@@ -1,217 +1,48 @@
 # 02-review-checklists.md
 
-## Business logic / services
+Each section pairs a review question with what this codebase does today, with a `file:line` you can open. Items marked **open** are defects or risks in the current code - use them to calibrate your own reviews. Verified against the source on 2026-10-06.
 
-What to look for
-- Clear boundaries between normalization, orchestration, and persistence.
-- Deterministic invariants for status transitions and summary/cost updates.
-- Fail-fast behavior for malformed inputs.
+## Review creation (`src/app/api/reviews/route.ts`)
 
-Common failure modes
-- Implicit assumptions in defaults that quietly change behavior.
-- Shared mutable state across concurrent calls.
-- Silent swallowing of model payload problems as partial failures.
+- **Is input validated before any write?** Yes: `reviewSourceSchema.safeParse` (line 40) and the project lookup (45-51) both return before the insert at line 75.
+- **Do multi-step writes share a transaction?** **Open:** no. Insert review (75), write rules (95-113), update metadata (121-124) are separate. A failure after line 75 leaves a `pending` review.
+- **Do storage and response agree?** **Open:** no. The update at line 123 stores `{ ...sourceMetadata, template, rules }`, but the response at line 129 returns `row.sourceMetadata`, the value captured by `.returning()` at line 85 *before* that update, so the client never sees `template` or `rules`.
+- **Is the stored rules snapshot the rules the review used?** **Open:** no. `rules` is read at line 92, before the submitted rules are written (95-113), and line 123 stores that old row (`rules ? { ...rules } : undefined`). Submitting new rules therefore snapshots the previous ones, and a project with no rules row snapshots `undefined` even though a row was just inserted. (The canonical copy, `elirc/d2`, fixes both by building one `reviewMetadata` object from the parsed submitted rules.)
+- **Does a missing optional reference fail loudly?** **Open:** an unknown `promptTemplateId` silently yields `template: undefined` (65-73, 115-116).
+- **Do filters mean what they say?** **Open:** in `GET`, `from` filters `createdAt` but `to` filters `completedAt` (16-17), so `?to=` silently drops every pending or failed review (their `completedAt` is null). No pagination either (19-29).
+- **Is the same thing validated twice?** `rules` is validated by `reviewSourceSchema` (`src/lib/validation/schemas.ts:57`) and again at line 95; the second `safeParse` can never fail in production.
 
-Good questions
-- What is the source of truth for review state?
-- What happens if one chunk succeeds and the next chunk fails?
-- Are status transitions explicit and observable?
+## Streaming (`src/app/api/reviews/[id]/stream/route.ts`, `src/lib/review/anthropic-review.ts`)
 
-Subtle bugs for junior engineers
-- treating validation failures as recoverable and continuing partial analysis,
-- writing findings before validating line mapping,
-- forgetting to include source metadata that later routes depend on.
+- **Does the consumer use the stored snapshot?** **Open:** no - it re-reads the active template and current rules (stream route 23-28) and ignores `sourceMetadata.template` / `.rules`. A review created with `promptTemplateId` runs with the wrong prompt.
+- **Is the run at-most-once?** **Open:** no status guard; every GET re-runs the review. `anthropic-review.ts:71` sets `running` unconditionally and each finding gets a fresh UUID (line 133), so an `EventSource` auto-reconnect duplicates findings and cost.
+- **Are tool calls deduplicated deterministically?** Mostly, via `handledToolCalls`; but the fallback key includes `Math.random()` (`anthropic-review.ts:154`), so a call without id or index can never be recognised as already handled.
+- **Is every failure terminal?** On a thrown error the review is set to `error` and the error rethrown (`anthropic-review.ts:265-268`); the route turns it into an SSE `error` event with the raw `error.message` (stream route 87-88). Malformed tool payloads are dropped silently (`handleToolPayload` returns `null`).
+- **Is cost tracked honestly?** Token counts and an estimated cost are stored, with hardcoded per-token coefficients (`anthropic-review.ts:261`).
 
-## API routes / controllers
+## Sharing and secrets
 
-What to look for
-- input validation before business rules,
-- explicit HTTP status and error payload shape,
-- parameter handling for route IDs and query filters,
-- idempotency expectations.
+- **Who can read share-link secrets?** **Open:** `GET /api/reviews/[id]` includes `shareLinks: true` (`src/app/api/reviews/[id]/route.ts:25`) - every link's slug and `passwordHash` - with no authentication.
+- **How are passwords stored and compared?** **Open:** unsalted SHA-256 (`src/app/api/reviews/[id]/share/route.ts:10-12`), compared with `!==` (`src/app/api/reviews/share/[token]/route.ts:29`), and sent as `?password=` (line 15), which ends up in logs.
+- **What does a shared link reveal?** The whole review row (`share/[token]/route.ts:34-52`), including `unifiedDiff` and `sourceMetadata` with any `projectContext` file contents, not just findings.
+- **Is expiry enforced?** Yes, 410 after `expiresAt` (`share/[token]/route.ts:24-26`).
 
-Common failure modes
-- mismatched query params (e.g., `from`/`to` semantics),
-- stale data due to missing ordering,
-- trust of optional params without schema checks.
+## GitHub integration (`src/app/api/github/post-review/route.ts`)
 
-Good questions
-- Could the endpoint be called with missing/invalid IDs safely?
-- Which queries can become full scans under load?
-- Are errors user-readable and logs actionable?
+- **Is the payload validated?** Only for presence (lines 21-25), via a type cast rather than Zod.
+- **What happens on partial failure?** **Open:** comments are posted one by one in a loop (47-56); a failure mid-loop leaves some comments posted and returns a 500, and a retry posts the first ones again.
+- **Where does the token come from?** The request body (`githubToken`). It is not stored, but anyone who can call the route can make the server post with any token they supply.
 
-Subtle bugs
-- mixing timestamp fields (`createdAt` vs `completedAt`) accidentally in filters,
-- returning incomplete nested relations while callers expect fields.
+## Data and persistence
 
-## Database schema and persistence logic
+- **Can the database client leak connections?** `src/lib/db/client.ts:14-16` creates a new `Pool` on every module evaluation; only the Drizzle wrapper is cached on `globalThis` (18-22). In dev hot reload, each reload creates a pool that is never used or closed.
+- **Are defaults consistent?** `POST /api/projects` always inserts a rules row and an active template (`src/app/api/projects/route.ts:37-53`), so the "no rules row" branch in review creation only occurs for projects created some other way.
 
-What to look for
-- foreign keys and cascade behavior,
-- enum constraints and nullable columns,
-- indexes for common query paths,
-- transaction boundaries.
+## Authorization
 
-Common failure modes
-- writing denormalized JSON without schema evolution discipline,
-- forgetting cascade rules for dependent data,
-- orphan rows when status transitions are interrupted.
+- **Is any route authenticated?** **Open:** no. `grep -rli "session" src` finds nothing; every route is public. Review ids are UUIDs, which makes them hard to guess but not secret once shared.
 
-Good questions
-- Which queries rely on `review_findings.reviewId` always existing?
-- Are relation lookups consistent across API and UI?
-- Do we have enough indexes on `reviews` status/project/time filters?
+## Tests
 
-Subtle bugs
-- missing transaction around “create review + metadata update” multi-step updates,
-- assuming promptTemplate lookup always returns one active row,
-- duplicate findings for the same line due to re-runs without dedupe.
-
-## Frontend state and UI behavior
-
-What to look for
-- single source of truth for review lifecycle state,
-- SSE event handling and cleanup,
-- optimistic display versus server-confirmed state.
-
-Common failure modes
-- stale event listeners after component re-render,
-- memory leaks from unclosed `EventSource`,
-- disabling user controls incorrectly when asynchronous state changes.
-
-Good questions
-- Is the UI handling both `status` and `done`/`error` paths?
-- Are findings sorted/merged before render?
-- What happens when an SSE event payload is malformed?
-
-Subtle bugs
-- deduplicating findings by key is missing, causing duplicates on rapid refresh,
-- preview payloads using stale project/context state due to closure.
-
-## Async code / concurrency / race conditions
-
-What to look for
-- one-time starts (`isRunning` guard),
-- overlapping requests,
-- stream lifecycle during unmount/re-open.
-
-Common failure modes
-- multiple concurrent `EventSource` connections for one review,
-- race between stream completion and final fetch,
-- partially written results when model stream terminates unexpectedly.
-
-Good questions
-- What protects against two review starts from the same view?
-- Are shared mutable maps/accumulators partitioned per stream request?
-- Can retries duplicate findings?
-
-Subtle bugs
-- `findings` appended in async callback order that differs from UI order expectation,
-- using `Math.random()` in keying tool calls without deterministic fallback.
-
-## Auth / permissions / security-sensitive paths
-
-What to look for
-- route-level authentication/authorization,
-- link-sharing checks,
-- password hashing and comparison,
-- protected export endpoints.
-
-Common failure modes
-- treating random link slug as sufficient security,
-- leaking sensitive stack traces,
-- timing side-channel patterns in 403/404 behavior.
-
-Good questions
-- Which routes should be private by default?
-- Is password storage one-way and compared safely?
-- Are any secrets being echoed in logs or error payloads?
-
-Subtle bugs
-- share token reused without expiry/rotation policy enforcement,
-- 403 behavior depending on missing query params with same error body as invalid IDs.
-
-## Realtime or event-driven code
-
-What to look for
-- SSE formatting and event names,
-- proper flush/close behavior,
-- resilient parsing of event payloads.
-
-Common failure modes
-- unterminated SSE frames,
-- missing heartbeats causing intermediaries to timeout in long reviews,
-- event-name drift between producer and consumer.
-
-Good questions
-- Which events are required for correct UI render?
-- How does consumer react if a required event is missing?
-- Is there backpressure or cleanup when the client disconnects?
-
-Subtle bugs
-- event stream closed without explicit final state,
-- using browser-only assumptions inside server stream handler.
-
-## Error handling and observability
-
-What to look for
-- explicit catch paths returning useful status codes,
-- persisted status update on exceptions,
-- structured error logs around external calls.
-
-Common failure modes
-- user sees generic failure while backend silently stalls,
-- losing original error context when wrapping,
-- no visibility into per-chunk failures.
-
-Good questions
-- Does the code guarantee terminal status on every failure path?
-- Are upstream API errors captured with enough context?
-- Can operators reconstruct what happened from stored counters and events?
-
-Subtle bugs
-- status set to `error` but stream also emits completion events,
-- inconsistent `content-type` for markdown/pdf downloads.
-
-## Types, contracts, and validation
-
-What to look for
-- one source of truth for schema and shared type definitions,
-- narrow unions/enums for input and output modes,
-- runtime validation at boundaries.
-
-Common failure modes
-- schema and runtime code drifting out of sync,
-- unchecked `any` from JSON parsing,
-- over-broad optional fields hiding missing data problems.
-
-Good questions
-- What fields are optional by contract vs accidentally optional due to parse fallback?
-- Are output contracts versioned between API producer and UI consumer?
-- Which values are validated in route vs trusted from DB model?
-
-Subtle bugs
-- severity values accepted in prompt output but not constrained downstream,
-- JSON parse fallback returning `undefined` while UI expects arrays.
-
-## Tests and missing test coverage
-
-What to look for
-- boundary tests for schema validations,
-- diff parser unit tests for edge cases,
-- SSE event parser and endpoint contract tests.
-
-Common gaps
-- no tests for malformed streamed JSON,
-- no tests for chunking very large diffs,
-- no negative path tests for share link expiry/password.
-
-Good questions
-- What is the smallest set of tests that would prevent the most likely regressions?
-- Which layer is hardest to mock and should be integration tested instead?
-- Are async failure paths covered with deterministic fixtures?
-
-Subtle bugs often caught by tests
-- line mapping off-by-one,
-- status never reaching `complete` on long streams,
-- duplicate findings when retries happen.
+- **What is covered?** Nothing: this repository has no `tests/` directory and `package.json` has no `test` script. The two metadata defects above are exactly what a first test of `POST /api/reviews` should pin.
+- **What is not?** Everything, including the diff parser (`src/lib/diff/parse.ts`, 295 lines), `PartialJsonAccumulator`, the stream route, share/export routes, and real Zod/Drizzle behaviour. `PartialJsonAccumulator` (`src/lib/streaming/partial-json.ts`) and `parse.ts` are pure functions and are the cheapest next tests to write.

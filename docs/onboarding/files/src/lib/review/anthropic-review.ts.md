@@ -76,8 +76,10 @@ Tradeoffs:
   - A malformed tool payload can be dropped silently if parsing fails.
   - Missing tool-use cleanup could leave inconsistent partial accumulators in long streams.
 - Edge cases:
-  - `mapLineToRange` returns null when file path/lines are missing in map, still writes finding with `diffLinePosition: null`.
-  - `Math.random()` in fallback tool call keys introduces nondeterministic dedupe behavior.
+  - `findPositionForRange` (from `src/lib/diff/parse.ts`) returns null when the file or lines are not in the diff map; the finding is still written, with `diffLinePosition: null`.
+  - `Math.random()` in the fallback tool-call key (`getToolCallKey`, line 154) means a call with neither id nor index can never match `handledToolCalls`, so dedupe silently does not apply to it.
+- Idempotency:
+  - Nothing stops a second run for the same review: status is set to `running` unconditionally (line 71) and each finding is inserted with a fresh UUID (line 133). The stream route has no status guard, so re-opening the stream duplicates findings.
 - State consistency:
   - Status transitions happen in DB; failure handling should always finalize state.
 - Async behavior:

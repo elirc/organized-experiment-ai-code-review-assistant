@@ -22,9 +22,9 @@ Any database issue in the app usually traces back to this file (connection strin
 - It creates one `pg.Pool` from that DSN.
 - It calls `drizzle(pool, { schema })` to create the query client.
 - In non-production, it writes this client to `globalThis.__db`.
-- Subsequent imports in the same process return the cached client.
+- Subsequent evaluations in the same process reuse the cached Drizzle client.
 
-This design avoids opening a new pool for every file import in dev while still staying explicit.
+Caveat: the `new Pool(...)` call (lines 14-16) runs before the cache check on line 18, so every module evaluation (for example each dev hot reload) still creates a new pool; only the Drizzle wrapper is reused, and the new pool is never used or closed.
 
 ## How It Connects To Other Files
 - Imported by almost every API route (`app/api/...`) and core service (`lib/review/...`).
@@ -33,7 +33,7 @@ This design avoids opening a new pool for every file import in dev while still s
 
 ## Important Design Choices
 - Throwing if `DATABASE_URL` is missing provides a loud startup failure.
-- Global cache avoids repeated pool initialization during hot reload.
+- Global cache reuses the Drizzle client during hot reload (but not the pool - see above).
 - Keeps this module environment-agnostic and lightweight.
 
 Tradeoffs:

@@ -103,10 +103,10 @@ Suggested exercise:
 ## Stage 7: Extend safely
 
 Optional after stages above:
-- `app/api/github/...`
-- `app/api/reviews/.../export`, `/share`, and template routes
-- `app/review/[id]/page.tsx`
-- `components/review/diff-viewer.tsx`
+- `src/app/api/github/...`
+- `src/app/api/reviews/.../export`, `/share`, and template routes
+- `src/app/review/[id]/page.tsx`
+- `src/components/review/diff-viewer.tsx`
 
 What to check first when touching these:
 - API contract changes are reflected in both call site and UI.
